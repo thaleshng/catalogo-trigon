@@ -2,6 +2,41 @@ import { Product } from '../types';
 import { supabase } from '../lib/supabase';
 import { slugify } from '../utils/slugify';
 
+const LOCAL_PRODUCT_COSTS_KEY = 'trigon_product_costs_v1';
+
+function readLocalProductCosts(): Record<string, number | null> {
+  try {
+    const raw = localStorage.getItem(LOCAL_PRODUCT_COSTS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalProductCost(productId: string, costPrice: number | null) {
+  try {
+    const map = readLocalProductCosts();
+    if (costPrice === null) {
+      delete map[productId];
+    } else {
+      map[productId] = costPrice;
+    }
+    localStorage.setItem(LOCAL_PRODUCT_COSTS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isMissingCostColumnError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    (code === '42703' || code === 'PGRST204' || msg.includes('column')) &&
+    msg.includes('cost_price')
+  );
+}
+
 export interface ProductFilters {
   collectionId?: string;
   categoryId?: string;
@@ -11,6 +46,16 @@ export interface ProductFilters {
 }
 
 function mapProduct(row: any): Product {
+  const dbCost =
+    row.cost_price !== null && row.cost_price !== undefined
+      ? Number(row.cost_price)
+      : null;
+  const localCosts = dbCost === null ? readLocalProductCosts() : null;
+  const fallbackCost =
+    dbCost === null && localCosts && row.id in localCosts
+      ? localCosts[row.id]
+      : null;
+
   return {
     id: row.id,
     collectionId: row.collection_id || null,
@@ -19,6 +64,7 @@ function mapProduct(row: any): Product {
     slug: row.slug,
     description: row.description || '',
     price: Number(row.price) || 0,
+    costPrice: dbCost !== null ? dbCost : fallbackCost,
     stockQuantity: Number(row.stock_quantity) || 0,
     images: Array.isArray(row.images) ? row.images : [],
     isActive: row.is_active,
@@ -114,26 +160,47 @@ export const productService = {
     data: Omit<Product, 'id' | 'slug' | 'createdAt' | 'updatedAt'> & { slug?: string }
   ): Promise<Product> {
     const finalSlug = data.slug?.trim() || slugify(data.name);
+    const normalizedCost =
+      data.costPrice !== undefined && data.costPrice !== null && !Number.isNaN(Number(data.costPrice))
+        ? Math.max(0, Number(data.costPrice))
+        : null;
 
-    const { data: created, error } = await supabase
+    const basePayload: Record<string, any> = {
+      collection_id: data.collectionId || null,
+      category_id: data.categoryId || null,
+      name: data.name.trim(),
+      slug: finalSlug,
+      description: data.description || '',
+      price: Math.max(0, Number(data.price) || 0),
+      cost_price: normalizedCost,
+      stock_quantity: Math.max(0, Number(data.stockQuantity) || 0),
+      images: Array.isArray(data.images) && data.images.length > 0 ? data.images : [],
+      is_active: data.isActive ?? true,
+      featured: data.featured ?? false,
+      rarity: data.rarity || '',
+      language: data.language || 'Português',
+      condition: data.condition || 'Mint / Fresh Pack',
+    };
+
+    let { data: created, error } = await supabase
       .from('products')
-      .insert({
-        collection_id: data.collectionId || null,
-        category_id: data.categoryId || null,
-        name: data.name.trim(),
-        slug: finalSlug,
-        description: data.description || '',
-        price: Math.max(0, Number(data.price) || 0),
-        stock_quantity: Math.max(0, Number(data.stockQuantity) || 0),
-        images: Array.isArray(data.images) && data.images.length > 0 ? data.images : [],
-        is_active: data.isActive ?? true,
-        featured: data.featured ?? false,
-        rarity: data.rarity || '',
-        language: data.language || 'Português',
-        condition: data.condition || 'Mint / Fresh Pack',
-      })
+      .insert(basePayload)
       .select()
       .single();
+
+    if (error && isMissingCostColumnError(error)) {
+      const { cost_price: _ignored, ...fallbackPayload } = basePayload;
+      const retry = await supabase
+        .from('products')
+        .insert(fallbackPayload)
+        .select()
+        .single();
+      created = retry.data;
+      error = retry.error;
+      if (!error && created && normalizedCost !== null) {
+        writeLocalProductCost(created.id, normalizedCost);
+      }
+    }
 
     if (error) {
       console.error('Erro ao criar produto no Supabase:', error);
@@ -160,6 +227,12 @@ export const productService = {
     if (data.categoryId !== undefined) payload.category_id = data.categoryId || null;
     if (data.description !== undefined) payload.description = data.description;
     if (data.price !== undefined) payload.price = Math.max(0, Number(data.price));
+    if (data.costPrice !== undefined) {
+      payload.cost_price =
+        data.costPrice !== null && !Number.isNaN(Number(data.costPrice))
+          ? Math.max(0, Number(data.costPrice))
+          : null;
+    }
     if (data.stockQuantity !== undefined) payload.stock_quantity = Math.max(0, Number(data.stockQuantity));
     if (data.images !== undefined) payload.images = data.images;
     if (data.isActive !== undefined) payload.is_active = data.isActive;
@@ -168,12 +241,30 @@ export const productService = {
     if (data.language !== undefined) payload.language = data.language;
     if (data.condition !== undefined) payload.condition = data.condition;
 
-    const { data: updated, error } = await supabase
+    let { data: updated, error } = await supabase
       .from('products')
       .update(payload)
       .eq('id', id)
       .select()
       .single();
+
+    if (error && isMissingCostColumnError(error)) {
+      const savedCost = payload.cost_price ?? null;
+      const { cost_price: _ignored, ...fallbackPayload } = payload;
+      const retry = await supabase
+        .from('products')
+        .update(fallbackPayload)
+        .eq('id', id)
+        .select()
+        .single();
+      updated = retry.data;
+      error = retry.error;
+      if (!error && updated) {
+        writeLocalProductCost(id, savedCost);
+      }
+    } else if (!error && data.costPrice !== undefined) {
+      writeLocalProductCost(id, payload.cost_price ?? null);
+    }
 
     if (error) {
       console.error('Erro ao atualizar produto no Supabase:', error);

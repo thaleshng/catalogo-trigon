@@ -32,6 +32,7 @@ export interface Product {
   slug: string;
   description: string;
   price: number;
+  costPrice?: number | null;
   stockQuantity: number;
   images: string[];
   isActive: boolean;
@@ -101,8 +102,24 @@ export interface DashboardStats {
   outOfStockProducts: number;
   totalCollections: number;
   totalStockValue: number;
+  totalStockCostValue?: number;
   totalSalesCount: number;
   totalRevenue: number;
+}
+
+export type FinancialTransactionType = 'ENTRADA' | 'SAIDA';
+
+export interface FinancialTransaction {
+  id: string;
+  type: FinancialTransactionType;
+  category: string;
+  description: string;
+  amount: number;
+  date: string; // YYYY-MM-DD
+  paymentMethod?: string | null;
+  notes?: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type GiftStatus = 'reservado' | 'enviado';

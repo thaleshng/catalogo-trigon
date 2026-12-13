@@ -52,6 +52,7 @@ export const AdminProductsPage: React.FC = () => {
     categoryId: '',
     description: '',
     price: 0,
+    costPrice: '' as string,
     stockQuantity: 1,
     images: [] as string[],
     isActive: true,
@@ -99,6 +100,7 @@ export const AdminProductsPage: React.FC = () => {
       categoryId: categories[0]?.id || '',
       description: '',
       price: 99.90,
+      costPrice: '',
       stockQuantity: 1,
       images: ['https://images.unsplash.com/photo-1613770742268-3693246eb77a?q=80&w=1000&auto=format&fit=crop'],
       isActive: true,
@@ -120,6 +122,8 @@ export const AdminProductsPage: React.FC = () => {
       categoryId: prod.categoryId || categories[0]?.id || '',
       description: prod.description,
       price: prod.price,
+      costPrice:
+        prod.costPrice !== null && prod.costPrice !== undefined ? String(prod.costPrice) : '',
       stockQuantity: prod.stockQuantity,
       images: prod.images && prod.images.length > 0 ? [...prod.images] : [],
       isActive: prod.isActive,
@@ -158,6 +162,10 @@ export const AdminProductsPage: React.FC = () => {
         categoryId: organizationType === 'category' ? formData.categoryId : null,
         description: formData.description,
         price: Number(formData.price),
+        costPrice:
+          formData.costPrice.trim() !== '' && !Number.isNaN(parseFloat(formData.costPrice))
+            ? Math.max(0, parseFloat(formData.costPrice))
+            : null,
         stockQuantity: Number(formData.stockQuantity),
         images: formData.images.length > 0 ? formData.images : ['https://images.unsplash.com/photo-1613770742268-3693246eb77a?q=80&w=1000&auto=format&fit=crop'],
         isActive: formData.isActive,
@@ -422,7 +430,12 @@ export const AdminProductsPage: React.FC = () => {
 
                       {/* Price */}
                       <td className="px-5 py-3 font-semibold text-white whitespace-nowrap">
-                        {formatCurrency(prod.price)}
+                        <div>{formatCurrency(prod.price)}</div>
+                        {prod.costPrice !== null && prod.costPrice !== undefined && (
+                          <div className="text-[11px] font-normal text-trigon-400">
+                            Custo: {formatCurrency(prod.costPrice)}
+                          </div>
+                        )}
                       </td>
 
                       {/* Stock */}
@@ -641,7 +654,7 @@ export const AdminProductsPage: React.FC = () => {
             {/* Price */}
             <div>
               <label className="block text-xs font-semibold uppercase text-trigon-300 mb-1">
-                Preço em R$ *
+                Preço de Venda em R$ *
               </label>
               <input
                 type="number"
@@ -656,8 +669,50 @@ export const AdminProductsPage: React.FC = () => {
               />
             </div>
 
-            {/* Stock Quantity */}
+            {/* Cost Price (Optional) */}
             <div>
+              <label className="block text-xs font-semibold uppercase text-trigon-300 mb-1">
+                Custo do Produto em R$ <span className="text-trigon-500 font-normal">(opcional)</span>
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={formData.costPrice}
+                onChange={(e) =>
+                  setFormData({ ...formData, costPrice: e.target.value })
+                }
+                placeholder="Ex: 45.00 (deixe vazio se não informar)"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-trigon-950 border border-trigon-750 text-white text-sm focus:outline-none focus:border-crimson-500 placeholder:text-trigon-600"
+              />
+              {formData.costPrice.trim() !== '' &&
+                !Number.isNaN(parseFloat(formData.costPrice)) && (
+                  <p className="mt-1 text-[11px] text-trigon-400">
+                    {(() => {
+                      const cost = parseFloat(formData.costPrice) || 0;
+                      const profit = formData.price - cost;
+                      const margin = formData.price > 0 ? (profit / formData.price) * 100 : 0;
+                      return (
+                        <>
+                          Lucro unitário:{' '}
+                          <span
+                            className={
+                              profit >= 0
+                                ? 'text-emerald-400 font-semibold'
+                                : 'text-crimson-400 font-semibold'
+                            }
+                          >
+                            {formatCurrency(profit)} ({margin.toFixed(1)}%)
+                          </span>
+                        </>
+                      );
+                    })()}
+                  </p>
+                )}
+            </div>
+
+            {/* Stock Quantity */}
+            <div className="sm:col-span-2">
               <label className="block text-xs font-semibold uppercase text-trigon-300 mb-1">
                 Quantidade em Estoque *
               </label>

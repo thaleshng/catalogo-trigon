@@ -108,6 +108,10 @@ export const stockService = {
       slug: updatedProduct.slug,
       description: updatedProduct.description || '',
       price: Number(updatedProduct.price),
+      costPrice:
+        updatedProduct.cost_price !== null && updatedProduct.cost_price !== undefined
+          ? Number(updatedProduct.cost_price)
+          : null,
       stockQuantity: Number(updatedProduct.stock_quantity),
       images: Array.isArray(updatedProduct.images) ? updatedProduct.images : [],
       isActive: updatedProduct.is_active,
@@ -228,6 +232,10 @@ export const stockService = {
       slug: updatedProduct.slug,
       description: updatedProduct.description || '',
       price: Number(updatedProduct.price),
+      costPrice:
+        updatedProduct.cost_price !== null && updatedProduct.cost_price !== undefined
+          ? Number(updatedProduct.cost_price)
+          : null,
       stockQuantity: Number(updatedProduct.stock_quantity),
       images: Array.isArray(updatedProduct.images) ? updatedProduct.images : [],
       isActive: updatedProduct.is_active,

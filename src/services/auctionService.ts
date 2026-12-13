@@ -423,8 +423,10 @@ Agradecemos pela atenção e por participar dos leilões da *TRIGON*! 🔺`;
 
     const auctions = (auctionsData || []).map(mapAuctionRow);
 
-    // Carrega itens para calcular os totais
-    const { data: itemsData } = await supabase.from('tcg_auction_items').select('*');
+    // Carrega apenas as colunas necessárias para calcular os totais (evita trafegar JSONB/fotos)
+    const { data: itemsData } = await supabase
+      .from('tcg_auction_items')
+      .select('id, auction_id, status, payment_status, is_freebie, final_price, initial_price, cost_price');
     const items = (itemsData || []).map(mapAuctionItemRow);
 
     return this.enrichAuctionsWithStats(auctions, items);
@@ -478,13 +480,16 @@ Agradecemos pela atenção e por participar dos leilões da *TRIGON*! 🔺`;
    * Obtém um leilão por ID com seus lotes / itens
    */
   async getAuctionById(id: string): Promise<{ auction: TcgAuction; items: TcgAuctionItem[] } | null> {
-    const { data: aucData, error: aucErr } = await supabase
-      .from('tcg_auctions')
-      .select('*')
-      .eq('id', id)
-      .maybeSingle();
+    const [aucRes, itemsRes] = await Promise.all([
+      supabase.from('tcg_auctions').select('*').eq('id', id).maybeSingle(),
+      supabase
+        .from('tcg_auction_items')
+        .select('*, customers(id, name, phone, email)')
+        .eq('auction_id', id)
+        .order('order_index', { ascending: true }),
+    ]);
 
-    if (aucErr && isMissingTableError(aucErr)) {
+    if (aucRes.error && isMissingTableError(aucRes.error)) {
       const localAuctions = readLocal<TcgAuction[]>(LOCAL_STORAGE_KEYS.AUCTIONS, []);
       const localItems = readLocal<TcgAuctionItem[]>(LOCAL_STORAGE_KEYS.AUCTION_ITEMS, []);
       const found = localAuctions.find((a) => a.id === id);
@@ -494,16 +499,10 @@ Agradecemos pela atenção e por participar dos leilões da *TRIGON*! 🔺`;
       return { auction: enriched, items };
     }
 
-    if (!aucData) return null;
+    if (!aucRes.data) return null;
 
-    const { data: itemsData } = await supabase
-      .from('tcg_auction_items')
-      .select('*, customers(id, name, phone, email)')
-      .eq('auction_id', id)
-      .order('order_index', { ascending: true });
-
-    const items = (itemsData || []).map(mapAuctionItemRow);
-    const [enriched] = this.enrichAuctionsWithStats([mapAuctionRow(aucData)], items);
+    const items = (itemsRes.data || []).map(mapAuctionItemRow);
+    const [enriched] = this.enrichAuctionsWithStats([mapAuctionRow(aucRes.data)], items);
 
     return { auction: enriched, items };
   },
@@ -1538,6 +1537,46 @@ Agradecemos pela atenção e por participar dos leilões da *TRIGON*! 🔺`;
   },
 
   /**
+   * Atualiza em lote o status de pagamento e/ou situação de envio de múltiplos arremates
+   */
+  async updateManyItemsStatuses(input: {
+    itemIds: string[];
+    paymentStatus?: AuctionPaymentStatus;
+    shippingStatus?: AuctionShippingStatus;
+  }): Promise<{ count: number }> {
+    if (!input.itemIds.length) return { count: 0 };
+
+    const nowIso = new Date().toISOString();
+    const payload: Record<string, any> = { updated_at: nowIso };
+    if (input.paymentStatus) payload.payment_status = input.paymentStatus;
+    if (input.shippingStatus) payload.shipping_status = input.shippingStatus;
+
+    const { error } = await supabase
+      .from('tcg_auction_items')
+      .update(payload)
+      .in('id', input.itemIds);
+
+    if (error && isMissingTableError(error)) {
+      const local = readLocal<TcgAuctionItem[]>(LOCAL_STORAGE_KEYS.AUCTION_ITEMS, []);
+      const idSet = new Set(input.itemIds);
+      let updated = 0;
+      for (const item of local) {
+        if (idSet.has(item.id)) {
+          if (input.paymentStatus) item.paymentStatus = input.paymentStatus;
+          if (input.shippingStatus) item.shippingStatus = input.shippingStatus;
+          item.updatedAt = nowIso;
+          updated++;
+        }
+      }
+      writeLocal(LOCAL_STORAGE_KEYS.AUCTION_ITEMS, local);
+      return { count: updated };
+    }
+
+    if (error) throw new Error(error.message || 'Erro ao atualizar status dos itens em lote.');
+    return { count: input.itemIds.length };
+  },
+
+  /**
    * Remove um item do leilão (se era carta reservada, estorna para o estoque)
    */
   async removeAuctionItem(itemId: string): Promise<void> {
@@ -1612,8 +1651,7 @@ Agradecemos pela atenção e por participar dos leilões da *TRIGON*! 🔺`;
   /**
    * Calcula estatísticas financeiras consolidadas de todos os leilões para o Dashboard
    */
-  async getDashboardStats(): Promise<AuctionDashboardStats> {
-    const auctions = await this.getAuctions();
+  computeDashboardStats(auctions: TcgAuction[]): AuctionDashboardStats {
     let totalItems = 0;
     let totalArrematados = 0;
     let totalNaoArrematados = 0;
@@ -1650,6 +1688,188 @@ Agradecemos pela atenção e por participar dos leilões da *TRIGON*! 🔺`;
       totalProfitValue,
       profitMargin,
     };
+  },
+
+  async getDashboardStats(): Promise<AuctionDashboardStats> {
+    const auctions = await this.getAuctions();
+    return this.computeDashboardStats(auctions);
+  },
+
+  /**
+   * Carrega em uma única rodada paralela (2 queries enxutas) todos os dados
+   * da tela de Leilões: lista de leilões, dashboard financeiro e grupos de arremates.
+   */
+  async getAuctionsOverviewData(): Promise<{
+    auctions: TcgAuction[];
+    stats: AuctionDashboardStats;
+    arremateGroups: CustomerArremateGroup[];
+  }> {
+    const [auctionsRes, itemsRes] = await Promise.all([
+      supabase.from('tcg_auctions').select('*').order('start_date', { ascending: false }),
+      supabase
+        .from('tcg_auction_items')
+        .select(
+          'id, auction_id, status, winning_customer_id, payment_status, shipping_status, is_freebie, final_price, initial_price, cost_price, title, subtitle, condition, language, api_image_url, order_index, created_at, updated_at, customers(id, name, phone, email)'
+        )
+        .order('order_index', { ascending: true })
+        .order('id', { ascending: true }),
+    ]);
+
+    if (auctionsRes.error && isMissingTableError(auctionsRes.error)) {
+      const localAuctions = readLocal<TcgAuction[]>(LOCAL_STORAGE_KEYS.AUCTIONS, []);
+      const localItems = readLocal<TcgAuctionItem[]>(LOCAL_STORAGE_KEYS.AUCTION_ITEMS, []);
+      const enriched = this.enrichAuctionsWithStats(localAuctions, localItems);
+      const stats = this.computeDashboardStats(enriched);
+      const arremateGroups = this.buildCustomerArremateGroups(
+        enriched,
+        localItems.filter((i) => i.status === 'ARREMATADO' && i.winningCustomerId)
+      );
+      return { auctions: enriched, stats, arremateGroups };
+    }
+
+    const rawAuctions = (auctionsRes.data || []).map(mapAuctionRow);
+    const allItems = (itemsRes.data || []).map(mapAuctionItemRow);
+
+    const enrichedAuctions = this.enrichAuctionsWithStats(rawAuctions, allItems);
+    const stats = this.computeDashboardStats(enrichedAuctions);
+    const arrematadoItems = allItems.filter(
+      (i) => i.status === 'ARREMATADO' && Boolean(i.winningCustomerId)
+    );
+    const arremateGroups = this.buildCustomerArremateGroups(enrichedAuctions, arrematadoItems);
+
+    return {
+      auctions: enrichedAuctions,
+      stats,
+      arremateGroups,
+    };
+  },
+
+  /**
+   * Carrega sob demanda apenas as fotos customizadas (custom_photo_url) dos itens
+   * arrematados de um leilão específico, evitando trafegar imagens base64 na listagem geral.
+   */
+  async getAuctionCustomPhotos(auctionId: string): Promise<Record<string, string>> {
+    const { data, error } = await supabase
+      .from('tcg_auction_items')
+      .select('id, custom_photo_url')
+      .eq('auction_id', auctionId)
+      .eq('status', 'ARREMATADO')
+      .not('custom_photo_url', 'is', null);
+
+    if (error && isMissingTableError(error)) {
+      const localItems = readLocal<TcgAuctionItem[]>(LOCAL_STORAGE_KEYS.AUCTION_ITEMS, []);
+      const map: Record<string, string> = {};
+      for (const it of localItems) {
+        if (it.auctionId === auctionId && it.status === 'ARREMATADO' && it.customPhotoUrl) {
+          map[it.id] = it.customPhotoUrl;
+        }
+      }
+      return map;
+    }
+
+    if (error || !data) return {};
+    const map: Record<string, string> = {};
+    for (const row of data) {
+      if (row.custom_photo_url) {
+        map[row.id] = row.custom_photo_url;
+      }
+    }
+    return map;
+  },
+
+  buildCustomerArremateGroups(
+    auctions: TcgAuction[],
+    rawItems: TcgAuctionItem[],
+    customerMap?: Map<string, Customer>
+  ): CustomerArremateGroup[] {
+    const auctionMap = new Map<string, TcgAuction>();
+    for (const a of auctions) auctionMap.set(a.id, a);
+
+    const groupsMap = new Map<string, TcgAuctionItem[]>();
+    for (const item of rawItems) {
+      if (!item.winningCustomerId) continue;
+      const key = `${item.winningCustomerId}__${item.auctionId}`;
+      const list = groupsMap.get(key) || [];
+      list.push(item);
+      groupsMap.set(key, list);
+    }
+
+    const result: CustomerArremateGroup[] = [];
+
+    for (const [key, items] of groupsMap.entries()) {
+      const [customerId, auctionId] = key.split('__');
+      const customer: Customer =
+        customerMap?.get(customerId) ||
+        (items[0]?.winningCustomer as Customer) || {
+          id: customerId,
+          name: 'Cliente não identificado',
+          phone: '',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+      const auction = auctionMap.get(auctionId) || {
+        id: auctionId,
+        code: '—',
+        title: 'Leilão',
+        status: 'FINALIZADO' as AuctionStatus,
+        startDate: new Date().toISOString(),
+        endDate: new Date().toISOString(),
+        paymentDeadlineHours: 48,
+        notes: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      const totalValue = items.reduce(
+        (acc, i) => acc + (i.isFreebie ? 0 : Number(i.finalPrice || i.initialPrice || 0)),
+        0
+      );
+
+      const endDateMs = new Date(auction.endDate).getTime();
+      const deadlineMs = endDateMs + (auction.paymentDeadlineHours || 48) * 60 * 60 * 1000;
+      const paymentDeadline = new Date(deadlineMs).toISOString();
+
+      const nowMs = Date.now();
+      const diffMs = deadlineMs - nowMs;
+      const hoursRemaining = Math.round(diffMs / (60 * 60 * 1000));
+      const allPaid = items.every((i) => i.paymentStatus === 'PAGO');
+      const isOverdue = !allPaid && diffMs < 0;
+
+      const shippingStatus = items.every((i) => i.shippingStatus === 'RECEBIDO')
+        ? 'RECEBIDO'
+        : items.some((i) => i.shippingStatus === 'ENVIADO')
+          ? 'ENVIADO'
+          : items.some((i) => i.shippingStatus === 'SOLICITADO')
+            ? 'SOLICITADO'
+            : 'NAO_SOLICITADO';
+
+      items.sort(
+        (a, b) =>
+          (a.orderIndex ?? 0) - (b.orderIndex ?? 0) ||
+          (a.title || '').localeCompare(b.title || '', 'pt-BR') ||
+          a.id.localeCompare(b.id)
+      );
+
+      result.push({
+        customer,
+        auction,
+        items,
+        totalValue,
+        paymentDeadline,
+        isOverdue,
+        hoursRemaining,
+        allPaid,
+        shippingStatus,
+      });
+    }
+
+    return result.sort((a, b) => {
+      const cmpAuc = (b.auction.code || '').localeCompare(a.auction.code || '');
+      if (cmpAuc !== 0) return cmpAuc;
+      const cmpName = (a.customer.name || '').localeCompare(b.customer.name || '', 'pt-BR');
+      if (cmpName !== 0) return cmpName;
+      return a.customer.id.localeCompare(b.customer.id);
+    });
   },
 
   /**

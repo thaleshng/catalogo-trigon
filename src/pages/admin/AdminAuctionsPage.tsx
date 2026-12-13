@@ -63,11 +63,8 @@ export const AdminAuctionsPage: React.FC = () => {
   const loadData = async () => {
     try {
       setLoading(true);
-      const [aucList, stats, groups] = await Promise.all([
-        auctionService.getAuctions(),
-        auctionService.getDashboardStats(),
-        auctionService.getCustomerArremateGroups(),
-      ]);
+      const { auctions: aucList, stats, arremateGroups: groups } =
+        await auctionService.getAuctionsOverviewData();
       setAuctions(aucList);
       setDashboardStats(stats);
       setArremateGroups(groups);

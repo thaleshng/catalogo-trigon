@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   CustomerArremateGroup,
   TcgAuction,
@@ -53,6 +53,28 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
 
   // Modal de Extrato Visual do Cliente
   const [receiptGroup, setReceiptGroup] = useState<CustomerArremateGroup | null>(null);
+
+  // Chave do grupo em atualização de status em lote
+  const [bulkUpdatingKey, setBulkUpdatingKey] = useState<string | null>(null);
+
+  // Cache sob demanda de custom_photo_url por item (carregado só quando o leilão é expandido)
+  const [customPhotosByItemId, setCustomPhotosByItemId] = useState<Record<string, string>>({});
+  const loadedPhotoAuctionsRef = useRef<Set<string>>(new Set());
+
+  const ensureAuctionPhotosLoaded = (auctionId: string) => {
+    if (!auctionId || loadedPhotoAuctionsRef.current.has(auctionId)) return;
+    loadedPhotoAuctionsRef.current.add(auctionId);
+    auctionService
+      .getAuctionCustomPhotos(auctionId)
+      .then((photoMap) => {
+        if (Object.keys(photoMap).length > 0) {
+          setCustomPhotosByItemId((prev) => ({ ...prev, ...photoMap }));
+        }
+      })
+      .catch(() => {
+        loadedPhotoAuctionsRef.current.delete(auctionId);
+      });
+  };
 
   const isCustomerExpanded = (key: string) => {
     return expandedKeys[key] ?? true;
@@ -179,9 +201,13 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
   const toggleAuction = (auctionId: string) => {
     setExpandedAuctions((prev) => {
       const current = prev[auctionId] ?? false;
+      const nextExpanded = !current;
+      if (nextExpanded) {
+        ensureAuctionPhotosLoaded(auctionId);
+      }
       return {
         ...prev,
-        [auctionId]: !current,
+        [auctionId]: nextExpanded,
       };
     });
   };
@@ -190,6 +216,7 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
     const next: Record<string, boolean> = {};
     for (const s of sectionsByAuction) {
       next[s.auction.id] = true;
+      ensureAuctionPhotosLoaded(s.auction.id);
     }
     setExpandedAuctions(next);
   };
@@ -260,6 +287,49 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
     }
   };
 
+  const handleUpdateGroupStatus = async (
+    g: CustomerArremateGroup,
+    updates: { paymentStatus?: AuctionPaymentStatus; shippingStatus?: AuctionShippingStatus }
+  ) => {
+    const groupKey = `${g.customer.id}__${g.auction.id}`;
+    const itemIds = g.items.map((it) => it.id);
+    if (!itemIds.length) return;
+
+    try {
+      setBulkUpdatingKey(groupKey);
+      await auctionService.updateManyItemsStatuses({
+        itemIds,
+        ...updates,
+      });
+
+      if (updates.paymentStatus) {
+        const paymentLabels: Record<AuctionPaymentStatus, string> = {
+          PENDENTE: 'Pendente',
+          PAGO: 'Pago',
+          VENCIDO: 'Vencido',
+        };
+        success(
+          `Pagamento de ${itemIds.length} carta(s) atualizado para ${paymentLabels[updates.paymentStatus]}!`
+        );
+      } else if (updates.shippingStatus) {
+        const shippingLabels: Record<AuctionShippingStatus, string> = {
+          NAO_SOLICITADO: 'Não Solicitado',
+          SOLICITADO: 'Solicitado',
+          ENVIADO: 'Enviado',
+          RECEBIDO: 'Recebido',
+        };
+        success(
+          `Envio de ${itemIds.length} carta(s) atualizado para ${shippingLabels[updates.shippingStatus]}!`
+        );
+      }
+      onRefresh();
+    } catch (err: any) {
+      error(err.message || 'Erro ao atualizar status em lote.');
+    } finally {
+      setBulkUpdatingKey(null);
+    }
+  };
+
   // Renderiza o card individual de um cliente e seus lotes
   const renderCustomerGroupCard = (g: CustomerArremateGroup) => {
     const groupKey = `${g.customer.id}__${g.auction.id}`;
@@ -272,6 +342,16 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
         (a.title || '').localeCompare(b.title || '', 'pt-BR') ||
         a.id.localeCompare(b.id)
     );
+
+    const uniquePaymentStatuses = new Set(g.items.map((it) => it.paymentStatus));
+    const uniformPaymentStatus: AuctionPaymentStatus | '' =
+      uniquePaymentStatuses.size === 1 ? g.items[0].paymentStatus : '';
+    const paidItemsCount = g.items.filter((it) => it.paymentStatus === 'PAGO').length;
+
+    const uniqueShippingStatuses = new Set(g.items.map((it) => it.shippingStatus));
+    const uniformShippingStatus: AuctionShippingStatus | '' =
+      uniqueShippingStatuses.size === 1 ? g.items[0].shippingStatus : '';
+    const isBulkUpdating = bulkUpdatingKey === groupKey;
 
     return (
       <div
@@ -403,7 +483,10 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
 
               <button
                 type="button"
-                onClick={() => setReceiptGroup(g)}
+                onClick={() => {
+                  ensureAuctionPhotosLoaded(g.auction.id);
+                  setReceiptGroup(g);
+                }}
                 title="Visualizar Extrato Visual da Trigon para enviar no WhatsApp"
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gradient-to-r from-amber-950/80 to-trigon-900 hover:from-amber-900/80 border border-amber-500/40 text-xs font-bold text-amber-300 transition-all shadow-sm shrink-0 whitespace-nowrap"
               >
@@ -423,9 +506,78 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
           </div>
         </div>
 
+        {/* Barra harmoniosa no cabeçalho para atualizar o status de todas as cartas de uma vez */}
+        <div className="mt-3 pt-2.5 border-t border-trigon-850/60 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-trigon-400">
+            Status em lote (<strong className="text-trigon-200">{g.items.length}</strong>{' '}
+            {g.items.length === 1 ? 'carta' : 'cartas'}):
+          </span>
+
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-trigon-400">
+              <span className="font-semibold uppercase tracking-wider text-[10px]">Pagamento</span>
+              <select
+                value={uniformPaymentStatus}
+                disabled={isBulkUpdating}
+                onChange={(e) => {
+                  const nextStatus = e.target.value as AuctionPaymentStatus;
+                  if (nextStatus) {
+                    handleUpdateGroupStatus(g, { paymentStatus: nextStatus });
+                  }
+                }}
+                title="Definir status de pagamento de todas as cartas deste cliente de uma vez"
+                className={`px-2 py-1 rounded-lg text-xs font-bold border focus:outline-none transition-colors disabled:opacity-50 cursor-pointer ${
+                  uniformPaymentStatus === 'PAGO'
+                    ? 'bg-emerald-950 text-emerald-300 border-emerald-500/40'
+                    : uniformPaymentStatus === 'VENCIDO'
+                      ? 'bg-crimson-950 text-crimson-300 border-crimson-500/50'
+                      : uniformPaymentStatus === 'PENDENTE'
+                        ? 'bg-amber-950 text-amber-300 border-amber-500/40'
+                        : 'bg-trigon-900 text-trigon-200 border-trigon-700'
+                }`}
+              >
+                {!uniformPaymentStatus && (
+                  <option value="" disabled>
+                    Misto ({paidItemsCount}/{g.items.length} pagas)
+                  </option>
+                )}
+                <option value="PENDENTE">Pendente</option>
+                <option value="PAGO">Pago</option>
+                <option value="VENCIDO">Vencido</option>
+              </select>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-trigon-400">
+              <span className="font-semibold uppercase tracking-wider text-[10px]">Envio</span>
+              <select
+                value={uniformShippingStatus}
+                disabled={isBulkUpdating}
+                onChange={(e) => {
+                  const nextStatus = e.target.value as AuctionShippingStatus;
+                  if (nextStatus) {
+                    handleUpdateGroupStatus(g, { shippingStatus: nextStatus });
+                  }
+                }}
+                title="Definir situação de envio de todas as cartas deste cliente de uma vez"
+                className="px-2 py-1 rounded-lg bg-trigon-900 border border-trigon-750 text-white text-xs focus:outline-none transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {!uniformShippingStatus && (
+                  <option value="" disabled>
+                    Misto
+                  </option>
+                )}
+                <option value="NAO_SOLICITADO">Não Solicitado (Guardado)</option>
+                <option value="SOLICITADO">Solicitado</option>
+                <option value="ENVIADO">Enviado</option>
+                <option value="RECEBIDO">Recebido</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
         {/* Tabela dos Itens Arrematados (Expansível) */}
         {isExpanded && (
-          <div className="mt-4 pt-4 border-t border-trigon-850 overflow-x-auto">
+          <div className="mt-3 pt-3 border-t border-trigon-850 overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="text-trigon-400 uppercase tracking-wider border-b border-trigon-800">
@@ -440,7 +592,8 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
               </thead>
               <tbody className="divide-y divide-trigon-850">
                 {sortedItems.map((it: TcgAuctionItem) => {
-                  const activePhoto = it.customPhotoUrl || it.apiImageUrl;
+                  const activePhoto =
+                    it.customPhotoUrl || customPhotosByItemId[it.id] || it.apiImageUrl;
                   return (
                     <tr key={it.id} className="hover:bg-trigon-900/40 transition-colors">
                       <td className="py-2.5 flex items-center gap-2.5">
@@ -593,6 +746,7 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
               onChange={(e) => {
                 setSelectedAuctionFilter(e.target.value);
                 if (e.target.value) {
+                  ensureAuctionPhotosLoaded(e.target.value);
                   setExpandedAuctions((prev) => ({ ...prev, [e.target.value]: true }));
                 }
               }}
@@ -700,6 +854,7 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
                   const newFilter = selectedAuctionFilter === opt.auction.id ? '' : opt.auction.id;
                   setSelectedAuctionFilter(newFilter);
                   if (newFilter) {
+                    ensureAuctionPhotosLoaded(opt.auction.id);
                     setExpandedAuctions((prev) => ({ ...prev, [opt.auction.id]: true }));
                   }
                 }}
@@ -899,7 +1054,13 @@ export const AuctionArrematesTab: React.FC<AuctionArrematesTabProps> = ({
         <AuctionCustomerReceiptModal
           isOpen={Boolean(receiptGroup)}
           onClose={() => setReceiptGroup(null)}
-          group={receiptGroup}
+          group={{
+            ...receiptGroup,
+            items: receiptGroup.items.map((it) => ({
+              ...it,
+              customPhotoUrl: it.customPhotoUrl || customPhotosByItemId[it.id] || null,
+            })),
+          }}
         />
       )}
     </div>
