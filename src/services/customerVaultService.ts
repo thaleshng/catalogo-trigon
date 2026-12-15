@@ -169,6 +169,24 @@ function mapShipmentRow(row: any): CustomerShipmentPackage {
 // Inicializa seed de recuperação local
 ensureLocalSeed();
 
+function formatSubtitleForQuantity(subtitle: string | undefined, quantity: number): string | undefined {
+  if (!subtitle) return undefined;
+  const trimmed = subtitle.trim();
+  if (/^\d+x un\.\s*•\s*/i.test(trimmed)) {
+    const rest = trimmed.replace(/^\d+x un\.\s*•\s*/i, '');
+    return quantity > 1 ? `${quantity}x un. • ${rest}` : rest;
+  }
+  if (trimmed === 'Produto do Catálogo' && quantity > 1) {
+    return `${quantity}x un. • Produto do Catálogo`;
+  }
+  return trimmed;
+}
+
+export interface StockItemDispatchEntry {
+  item: CustomerVaultStockItem;
+  quantityToDispatch: number;
+}
+
 export const customerVaultService = {
   /**
    * Busca todas as cartas de leilão do cliente que foram PAGAS e ainda NÃO foram enviadas/recebidas
@@ -657,24 +675,41 @@ export const customerVaultService = {
   },
 
   /**
-   * Despacha o pacote completo da gaveta do cliente, registrando no Histórico de Envios
-   * Se elegível (>= R$ 100), registra fechamento na Quest
+   * Despacha itens selecionados da gaveta (total ou parcial, com suporte a fracionamento de quantidade),
+   * registrando no Histórico de Envios. Se elegível (>= R$ 100), registra fechamento na Quest.
    */
-  async dispatchFullVault(params: {
+  async dispatchVaultItems(params: {
     customer: Customer;
     auctionItems: TcgAuctionItem[];
-    stockItems: CustomerVaultStockItem[];
+    stockEntries: StockItemDispatchEntry[];
     registerQuestClosure: boolean;
     trackingCode?: string;
     carrier?: ShipmentCarrier;
     customCarrierName?: string;
     shippingCost?: number;
     notes?: string;
+    isPartialDispatch?: boolean;
   }): Promise<{ questClosureCreated: boolean; shipment: CustomerShipmentPackage }> {
     const carrier = params.carrier || 'CORREIOS_MINI';
     const nowIso = new Date().toISOString();
 
-    // 1. Marca cartas do leilão como ENVIADO
+    const normalizedStockEntries = params.stockEntries
+      .map((entry) => {
+        const availableQty = Math.max(1, Number(entry.item.quantity) || 1);
+        const qty = Math.min(availableQty, Math.max(0, Math.floor(Number(entry.quantityToDispatch) || 0)));
+        return {
+          item: entry.item,
+          availableQty,
+          quantityToDispatch: qty,
+        };
+      })
+      .filter((entry) => entry.quantityToDispatch > 0);
+
+    if (params.auctionItems.length === 0 && normalizedStockEntries.length === 0) {
+      throw new Error('Selecione ao menos um item ou unidade para despachar.');
+    }
+
+    // 1. Marca cartas do leilão selecionadas como ENVIADO
     for (const ai of params.auctionItems) {
       try {
         await auctionService.updateItemStatuses({
@@ -686,46 +721,160 @@ export const customerVaultService = {
       }
     }
 
-    // 2. Marca itens de estoque da gaveta como ENVIADO
-    const stockIds = params.stockItems.map((s) => s.id);
-    if (stockIds.length > 0) {
-      try {
-        await supabase
-          .from('customer_vault_stock_items')
-          .update({
-            shipping_status: 'ENVIADO',
-            updated_at: nowIso,
-          })
-          .in('id', stockIds);
-      } catch (err) {
-        console.warn('[customerVaultService] Falha ao marcar itens de estoque como ENVIADO no banco:', err);
-      }
+    // 2. Processa itens de estoque selecionados (envio integral ou split parcial seguro)
+    const allStockLocal = readLocal<CustomerVaultStockItem[]>(LOCAL_STORAGE_VAULT_STOCK, []);
+    let localStockMutated = false;
 
-      const allStock = readLocal<CustomerVaultStockItem[]>(LOCAL_STORAGE_VAULT_STOCK, []);
-      const setIds = new Set(stockIds);
-      for (const s of allStock) {
-        if (setIds.has(s.id)) {
-          s.shippingStatus = 'ENVIADO';
+    const dispatchedStockSnapshots: ShipmentItemSnapshot[] = [];
+
+    for (const entry of normalizedStockEntries) {
+      const { item, availableQty, quantityToDispatch } = entry;
+      const isPartialSplit = quantityToDispatch < availableQty;
+
+      if (!isPartialSplit) {
+        // Despacho integral deste item
+        try {
+          await supabase
+            .from('customer_vault_stock_items')
+            .update({
+              shipping_status: 'ENVIADO',
+              updated_at: nowIso,
+            })
+            .eq('id', item.id);
+        } catch (err) {
+          console.warn(`[customerVaultService] Falha ao marcar item ${item.id} como ENVIADO no banco:`, err);
         }
+
+        const localFound = allStockLocal.find((s) => s.id === item.id);
+        if (localFound) {
+          localFound.shippingStatus = 'ENVIADO';
+          localStockMutated = true;
+        }
+
+        dispatchedStockSnapshots.push({
+          id: item.id,
+          sourceType: 'STOCK',
+          name: item.name,
+          subtitle: item.subtitle,
+          condition: item.condition,
+          language: item.language,
+          finish: item.finish,
+          imageUrl: item.imageUrl || undefined,
+          unitPrice: Number(item.unitPrice || 0),
+          quantity: availableQty,
+          totalPrice: Number(item.unitPrice || 0) * availableQty,
+        });
+      } else {
+        // Despacho parcial: reduz a quantidade do registro que fica na gaveta
+        // e cria um registro irmão com status ENVIADO para integridade do histórico/recebimento
+        const remainingQty = availableQty - quantityToDispatch;
+        const remainingSubtitle = formatSubtitleForQuantity(item.subtitle, remainingQty);
+        const sentSubtitle = formatSubtitleForQuantity(item.subtitle, quantityToDispatch);
+
+        // 2a. Atualiza saldo restante na gaveta (Supabase)
+        try {
+          await supabase
+            .from('customer_vault_stock_items')
+            .update({
+              quantity: remainingQty,
+              subtitle: remainingSubtitle || null,
+              updated_at: nowIso,
+            })
+            .eq('id', item.id);
+        } catch (err) {
+          console.warn(`[customerVaultService] Falha ao atualizar saldo restante do item ${item.id}:`, err);
+        }
+
+        // 2b. Cria registro irmão ENVIADO (Supabase)
+        const splitPayload = {
+          customer_id: item.customerId,
+          variant_id: item.variantId || null,
+          product_id: item.productId || null,
+          name: item.name,
+          subtitle: sentSubtitle || null,
+          condition: item.condition || null,
+          language: item.language || null,
+          finish: item.finish || null,
+          image_url: item.imageUrl || null,
+          unit_price: Number(item.unitPrice || 0),
+          cost_price: Number(item.costPrice || 0),
+          quantity: quantityToDispatch,
+          payment_status: 'PAGO',
+          shipping_status: 'ENVIADO',
+          notes: item.notes || null,
+          created_at: item.createdAt || nowIso,
+        };
+
+        let dispatchedItemId = `vlt_split_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+        try {
+          const { data: insertedSplit, error: splitError } = await supabase
+            .from('customer_vault_stock_items')
+            .insert(splitPayload)
+            .select()
+            .single();
+
+          if (!splitError && insertedSplit?.id) {
+            dispatchedItemId = insertedSplit.id;
+          }
+        } catch (err) {
+          console.warn(`[customerVaultService] Falha ao criar registro parcial ENVIADO para ${item.id}:`, err);
+        }
+
+        // 2c. Espelha no fallback localStorage
+        const localFound = allStockLocal.find((s) => s.id === item.id);
+        if (localFound) {
+          localFound.quantity = remainingQty;
+          localFound.subtitle = remainingSubtitle;
+          localStockMutated = true;
+        }
+        allStockLocal.unshift({
+          ...item,
+          id: dispatchedItemId,
+          quantity: quantityToDispatch,
+          subtitle: sentSubtitle,
+          shippingStatus: 'ENVIADO',
+        });
+        localStockMutated = true;
+
+        dispatchedStockSnapshots.push({
+          id: dispatchedItemId,
+          sourceType: 'STOCK',
+          name: item.name,
+          subtitle: sentSubtitle,
+          condition: item.condition,
+          language: item.language,
+          finish: item.finish,
+          imageUrl: item.imageUrl || undefined,
+          unitPrice: Number(item.unitPrice || 0),
+          quantity: quantityToDispatch,
+          totalPrice: Number(item.unitPrice || 0) * quantityToDispatch,
+        });
       }
-      writeLocal(LOCAL_STORAGE_VAULT_STOCK, allStock);
     }
 
-    // 3. Calcula total consolidado do pacote
+    if (localStockMutated) {
+      writeLocal(LOCAL_STORAGE_VAULT_STOCK, allStockLocal);
+    }
+
+    // 3. Calcula total consolidado do pacote despachado
     const totalValue =
       params.auctionItems.reduce((acc, i) => acc + (i.isFreebie ? 0 : Number(i.finalPrice || i.initialPrice || 0)), 0) +
-      params.stockItems.reduce((acc, i) => acc + Number(i.unitPrice || 0) * (i.quantity || 1), 0);
+      dispatchedStockSnapshots.reduce((acc, s) => acc + s.totalPrice, 0);
+
+    const stockDispatchedUnits = dispatchedStockSnapshots.reduce((acc, s) => acc + s.quantity, 0);
 
     const isQuestClosure = params.registerQuestClosure && totalValue >= 100;
     let questClosureCreated = false;
 
     if (isQuestClosure) {
       try {
+        const dispatchKindLabel = params.isPartialDispatch ? 'Envio Parcial da Gaveta' : 'Envio Gaveta Consolidada';
         await questService.createClosure({
           customerId: params.customer.id,
           totalValue,
-          saleReference: `Envio Gaveta Consolidada (${params.auctionItems.length} leilões + ${params.stockItems.length} estoque)`,
-          notes: `Fechamento registrado automaticamente via expedição consolidada da Gaveta do cliente.`,
+          saleReference: `${dispatchKindLabel} (${params.auctionItems.length} leilões + ${stockDispatchedUnits} un. estoque)`,
+          notes: `Fechamento registrado automaticamente via ${params.isPartialDispatch ? 'despacho controlado parcial' : 'expedição consolidada'} da Gaveta do cliente.`,
         });
         questClosureCreated = true;
       } catch (err) {
@@ -750,24 +899,10 @@ export const customerVaultService = {
         totalPrice: ai.isFreebie ? 0 : Number(ai.finalPrice || ai.initialPrice || 0),
         isFreebie: ai.isFreebie,
       })),
-      ...params.stockItems.map((si) => ({
-        id: si.id,
-        sourceType: 'STOCK' as const,
-        name: si.name,
-        subtitle: si.subtitle,
-        condition: si.condition,
-        language: si.language,
-        finish: si.finish,
-        imageUrl: si.imageUrl || undefined,
-        unitPrice: Number(si.unitPrice || 0),
-        quantity: si.quantity || 1,
-        totalPrice: Number(si.unitPrice || 0) * (si.quantity || 1),
-      })),
+      ...dispatchedStockSnapshots,
     ];
 
-    const totalUnits =
-      params.auctionItems.length +
-      params.stockItems.reduce((acc, i) => acc + (i.quantity || 1), 0);
+    const totalUnits = params.auctionItems.length + stockDispatchedUnits;
 
     // Endereço formatado do cliente
     let addressStr = '';
@@ -849,35 +984,83 @@ export const customerVaultService = {
   },
 
   /**
+   * Despacha o pacote completo da gaveta do cliente, registrando no Histórico de Envios
+   * Se elegível (>= R$ 100), registra fechamento na Quest
+   */
+  async dispatchFullVault(params: {
+    customer: Customer;
+    auctionItems: TcgAuctionItem[];
+    stockItems: CustomerVaultStockItem[];
+    registerQuestClosure: boolean;
+    trackingCode?: string;
+    carrier?: ShipmentCarrier;
+    customCarrierName?: string;
+    shippingCost?: number;
+    notes?: string;
+  }): Promise<{ questClosureCreated: boolean; shipment: CustomerShipmentPackage }> {
+    return this.dispatchVaultItems({
+      customer: params.customer,
+      auctionItems: params.auctionItems,
+      stockEntries: params.stockItems.map((item) => ({
+        item,
+        quantityToDispatch: item.quantity || 1,
+      })),
+      registerQuestClosure: params.registerQuestClosure,
+      trackingCode: params.trackingCode,
+      carrier: params.carrier,
+      customCarrierName: params.customCarrierName,
+      shippingCost: params.shippingCost,
+      notes: params.notes,
+      isPartialDispatch: false,
+    });
+  },
+
+  /**
    * Atualiza o status do pacote no histórico (ENVIADO <-> RECEBIDO)
    * Se marcado como RECEBIDO, sincroniza os itens para RECEBIDO
    */
   async updateShipmentStatus(shipmentId: string, newStatus: ShipmentStatus): Promise<void> {
     const nowIso = new Date().toISOString();
     const deliveredAt = newStatus === 'RECEBIDO' ? nowIso : null;
+    let shipmentItems: ShipmentItemSnapshot[] = [];
 
     try {
-      await supabase
+      const { data } = await supabase
         .from('customer_shipments')
         .update({
           status: newStatus,
           delivered_at: deliveredAt,
           updated_at: nowIso,
         })
-        .eq('id', shipmentId);
+        .eq('id', shipmentId)
+        .select('items')
+        .maybeSingle();
+
+      if (data && Array.isArray(data.items)) {
+        shipmentItems = data.items;
+      }
     } catch (err) {
       console.warn('[customerVaultService] Falha ao atualizar envio no Supabase:', err);
     }
 
     const allShipments = readLocal<CustomerShipmentPackage[]>(LOCAL_STORAGE_SHIPMENTS, []);
-    const shipment = allShipments.find((s) => s.id === shipmentId);
-    if (shipment) {
-      shipment.status = newStatus;
-      shipment.updatedAt = nowIso;
-      shipment.deliveredAt = deliveredAt || undefined;
+    const localShipment = allShipments.find((s) => s.id === shipmentId);
+    if (localShipment) {
+      localShipment.status = newStatus;
+      localShipment.updatedAt = nowIso;
+      localShipment.deliveredAt = deliveredAt || undefined;
+      if (shipmentItems.length === 0 && Array.isArray(localShipment.items)) {
+        shipmentItems = localShipment.items;
+      }
+      writeLocal(LOCAL_STORAGE_SHIPMENTS, allShipments);
+    }
 
-      // Sincroniza o status dos itens no banco / local
-      for (const item of shipment.items) {
+    // Sincroniza o status dos itens no banco / local
+    if (shipmentItems.length > 0) {
+      const allStock = readLocal<CustomerVaultStockItem[]>(LOCAL_STORAGE_VAULT_STOCK, []);
+      let localStockChanged = false;
+
+      for (const item of shipmentItems) {
         if (item.sourceType === 'AUCTION') {
           try {
             await auctionService.updateItemStatuses({
@@ -897,16 +1080,17 @@ export const customerVaultService = {
             console.warn('[customerVaultService] Falha ao atualizar item de estoque no Supabase:', err);
           }
 
-          const allStock = readLocal<CustomerVaultStockItem[]>(LOCAL_STORAGE_VAULT_STOCK, []);
           const found = allStock.find((s) => s.id === item.id);
           if (found) {
             found.shippingStatus = newStatus;
-            writeLocal(LOCAL_STORAGE_VAULT_STOCK, allStock);
+            localStockChanged = true;
           }
         }
       }
 
-      writeLocal(LOCAL_STORAGE_SHIPMENTS, allShipments);
+      if (localStockChanged) {
+        writeLocal(LOCAL_STORAGE_VAULT_STOCK, allStock);
+      }
     }
   },
 
